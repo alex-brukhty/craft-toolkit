@@ -347,7 +347,8 @@ class CacheService
 
                     $handles = array_filter($cacheRelations[$handle], fn ($item) => !str_starts_with($item, '/'));
                     $uris = array_filter($cacheRelations[$handle], fn ($item) => str_starts_with($item, '/'));
-                    $queries = [Entry::find()->section($handles)];
+                    // A rule can name a section or an entry type
+                    $queries = [Entry::find()->section($handles), Entry::find()->type($handles)];
                     if ($productElement) {
                         $queries[] = $productElement::find()->type($handles);
                     }
