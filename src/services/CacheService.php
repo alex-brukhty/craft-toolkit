@@ -198,8 +198,7 @@ class CacheService
             return;
         }
 
-        $all = $element::class === 'craft\\shopify\\elements\\Product';
-        $clearAll = $all || count($cacheRelations) === 0;
+        $clearAll = count($cacheRelations) === 0;
 
         // Saving a page can save many nested entries, which all resolve to the same page
         $target = $clearAll ? $element : $element->getRootOwner();
@@ -209,10 +208,7 @@ class CacheService
             return;
         }
 
-        Queue::push(new ClearCacheJob($all ? [
-            'all' => true,
-            'mutexKey' => $key,
-        ] : [
+        Queue::push(new ClearCacheJob([
             'elementId' => $target->id,
             'elementClass' => $target::class,
             'mutexKey' => $key,
