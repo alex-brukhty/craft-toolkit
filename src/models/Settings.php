@@ -15,6 +15,19 @@ class Settings extends Model
     public bool $cacheEnabled = false;
     public array $cacheInclude = [];
     public array $cacheExclude = [];
+    /**
+     * What to clear when an element is saved, keyed by its section handle, its type handle,
+     * or `shopifyProduct`. The element's own page and pages related to it always clear.
+     *
+     * A value is `'all'`, or an array of any of these:
+     * - a section or entry type handle: `'news'`
+     * - a URI: `'/about'`
+     * - a page and everything cached below it: `'/shop/*'`
+     * - pages a template tagged with `{% do cacheTag('listing') %}`: `'#listing'`
+     *
+     * A value can also be a closure that receives the element and returns either of those:
+     * `fn($product) => in_array('Donate', $product->tags) ? 'all' : ['/shop/*']`
+     */
     public array $cacheRelations = [];
     public array $additionalElementsToWatch = [];
     public array $excludeSiteIds = [];

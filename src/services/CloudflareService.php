@@ -19,6 +19,8 @@ class CloudflareService
 {
     public const API_BASE_URL = 'https://api.cloudflare.com/client/v4/';
 
+    private const MAX_URLS_PER_PURGE = 30;
+
     /**
      * @var ?Client
      */
@@ -123,6 +125,13 @@ class CloudflareService
     public function purgeUrls(array $urls = []): mixed
     {
         if (!$this->getClient() || count($urls) === 0) {
+            return null;
+        }
+
+        if (count($urls) > self::MAX_URLS_PER_PURGE) {
+            foreach (array_chunk($urls, self::MAX_URLS_PER_PURGE) as $chunk) {
+                $this->purgeUrls($chunk);
+            }
             return null;
         }
 

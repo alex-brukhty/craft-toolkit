@@ -10,6 +10,7 @@ use craft\helpers\Html;
 use craft\helpers\UrlHelper;
 use craft\helpers\ArrayHelper;
 use alexbrukhty\crafttoolkit\services\ImageTransformService;
+use alexbrukhty\crafttoolkit\Toolkit;
 use Throwable;
 use Twig\Extension\AbstractExtension;
 use Twig\TwigFilter;
@@ -50,9 +51,20 @@ class Extensions extends AbstractExtension
     /**
      * @inheritdoc
      */
+    /**
+     * Tags the current page so a `cacheRelations` rule can clear it: `{% do cacheTag('listing') %}`.
+     *
+     * @param string|string[] $tags
+     */
+    public function cacheTag(string|array $tags): void
+    {
+        Toolkit::getInstance()->cacheService->addCacheTags($tags);
+    }
+
     public function getFunctions()
     {
         return [
+            new TwigFunction('cacheTag', [$this, 'cacheTag']),
             new TwigFunction('getAssetRatio', [$this, 'getAssetRatio']),
             new TwigFunction('urlHelper', [$this, 'urlHelper']),
             new TwigFunction('getIconName', [$this, 'getIconName']),

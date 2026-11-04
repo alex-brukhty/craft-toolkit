@@ -7,6 +7,7 @@ use alexbrukhty\crafttoolkit\jobs\WarmCacheJob;
 use alexbrukhty\crafttoolkit\Toolkit;
 use alexbrukhty\crafttoolkit\utilities\CacheUtility;
 use alexbrukhty\crafttoolkit\models\Settings;
+use Closure;
 use Craft;
 use craft\base\Element;
 use craft\base\ElementInterface;
@@ -15,6 +16,7 @@ use craft\elements\Entry;
 use craft\elements\Asset;
 use craft\elements\db\ElementQueryInterface;
 use craft\errors\SiteNotFoundException;
+use craft\events\DeleteElementEvent;
 use craft\events\RegisterCacheOptionsEvent;
 use craft\events\RegisterComponentTypesEvent;
 use craft\helpers\App;
@@ -24,6 +26,7 @@ use craft\helpers\Html;
 use craft\helpers\Queue;
 use craft\helpers\UrlHelper;
 use craft\services\Elements;
+use craft\services\Structures;
 use craft\services\Utilities;
 use craft\utilities\ClearCaches;
 use craft\web\Response;
@@ -47,9 +50,18 @@ class CacheService
     // If a job waits longer than this, the worst case is one duplicate job.
     private const CLEAR_JOB_KEY_TTL = 60;
 
+    private const MAX_URI_LENGTH = 255;
+
+    private const CACHE_TAGS_FOLDER = '.tags';
+
     private bool $enabled;
     private string $cacheBasePath;
     private bool $isGuestRequest = false;
+
+    /**
+     * @var array<string, bool>
+     */
+    private array $pageTags = [];
 
     public function __construct() {
         $this->enabled = $this->getSettings()->cacheEnabled ?? false;
@@ -112,6 +124,10 @@ class CacheService
                     $uri = $request->getFullUri();
                     $site = Craft::$app->getSites()->getCurrentSite();
 
+                    if (!$this->isCacheablePage($uri, $response->content)) {
+                        return;
+                    }
+
                     if (in_array($site->id, $this->getSettings()->excludeSiteIds ?? [], true)) {
                         return;
                     }
@@ -140,7 +156,7 @@ class CacheService
                         return;
                     }
 
-                    $this->saveCache($response->content, $request->getAbsoluteUrl(), $site->baseUrl);
+                    $this->saveCache($response->content, $request->getAbsoluteUrl(), $site->baseUrl, $site->id);
                 },
                 append: false,
             );
@@ -160,6 +176,25 @@ class CacheService
                     }
                 );
             }
+
+            // A hard deleted element can't be looked up by the job, so get its URLs first
+            Event::on(Elements::class, Elements::EVENT_BEFORE_DELETE_ELEMENT,
+                function(DeleteElementEvent $event) {
+                    if ($event->hardDelete) {
+                        $this->queueClearForHardDelete($event->element);
+                    }
+                }
+            );
+
+            $structureEvent = version_compare(Craft::$app->getVersion(), '5.9.0', '>=')
+                ? Structures::EVENT_AFTER_UPDATE_ELEMENT
+                : Structures::EVENT_AFTER_MOVE_ELEMENT;
+
+            Event::on(Structures::class, $structureEvent,
+                function(mixed $event) {
+                    $this->queueClearForElement($event->element);
+                }
+            );
         }
 
         if (Craft::$app->getRequest()->getIsCpRequest()) {
@@ -171,7 +206,35 @@ class CacheService
         }
     }
 
-    private function queueClearForElement(ElementInterface $element): void
+    /**
+     * Whether a rendered page is safe to write to the cache.
+     */
+    private function isCacheablePage(string $uri, string $content): bool
+    {
+        // Transform generation URLs are only meant to be requested until the transform exists
+        if (str_contains(stripslashes($content), 'assets/generate-transform')) {
+            return false;
+        }
+
+        if (strlen($uri) > self::MAX_URI_LENGTH) {
+            return false;
+        }
+
+        // /About would get its own copy of /about, which nothing ever clears
+        if ($uri !== mb_strtolower($uri)) {
+            return false;
+        }
+
+        foreach (explode('/', $uri) as $segment) {
+            if (preg_match('/^(\.|%2e)+$/i', $segment)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function shouldClearForElement(ElementInterface $element): bool
     {
         $settings = $this->getSettings();
         $cacheRelations = $settings->cacheRelations ?? [];
@@ -179,11 +242,12 @@ class CacheService
         if (
             ElementHelper::isDraftOrRevision($element)
             || in_array($element->siteId, $settings->excludeSiteIds ?? [], true)
+            || ($element instanceof Asset && $element->getScenario() === Asset::SCENARIO_INDEX)
         ) {
-            return;
+            return false;
         }
 
-        $isWatched = in_array($element::class, $settings->additionalElementsToWatch ?? [], true)
+        return in_array($element::class, $settings->additionalElementsToWatch ?? [], true)
             || (
                 (count($cacheRelations) > 0 || $element->url)
                 && (
@@ -193,11 +257,34 @@ class CacheService
                     || $element::class === Asset::class
                 )
             );
+    }
 
-        if (!$isWatched) {
+    private function queueClearForHardDelete(ElementInterface $element): void
+    {
+        if (!$this->shouldClearForElement($element)) {
             return;
         }
 
+        $urls = [];
+        $elements = $element::find()->id($element->id)->siteId('*')->status(null)->trashed(null)->all();
+        foreach ($elements as $siteElement) {
+            if ($siteElement->url) {
+                $urls[$siteElement->url] = $siteElement->siteId;
+            }
+        }
+
+        if (count($urls) > 0) {
+            Queue::push(new ClearCacheJob(['urls' => $urls]));
+        }
+    }
+
+    private function queueClearForElement(ElementInterface $element): void
+    {
+        if (!$this->shouldClearForElement($element)) {
+            return;
+        }
+
+        $cacheRelations = $this->getSettings()->cacheRelations ?? [];
         $clearAll = count($cacheRelations) === 0;
 
         // Saving a page can save many nested entries, which all resolve to the same page
@@ -265,7 +352,7 @@ class CacheService
         return FileHelper::normalizePath($this->cacheBasePath . DIRECTORY_SEPARATOR . $host . DIRECTORY_SEPARATOR . ($urlIsFile ? $url : $url.'/index.html'));
     }
 
-    private function saveCache(string $content, string $url, $baseUrl): void
+    private function saveCache(string $content, string $url, $baseUrl, int $siteId): void
     {
         $uri = str_replace($baseUrl, '', $url);
         $uri = str_replace('__home__', '',  $uri);
@@ -276,6 +363,8 @@ class CacheService
                 $content .= '<!-- Cached on ' . date('c') . ' -->';
             }
             $path = $this->cacheFilePath($uri, $baseUrl);
+            // Tags go first, so a page never exists in the cache without them
+            $this->saveCacheTags($url, $siteId);
             FileHelper::writeToFile($path, $content);
         } catch (Exception|ErrorException|InvalidArgumentException $exception) {
             Craft::$app->log->logger->log($exception->getMessage(), 'warning', 'static-cache');
@@ -283,25 +372,105 @@ class CacheService
     }
 
     /**
+     * Tags the page being rendered, so it can be cleared by that tag later.
+     *
+     * @param string|string[] $tags
+     */
+    public function addCacheTags(string|array $tags): void
+    {
+        foreach ((array)$tags as $tag) {
+            $this->pageTags[(string)$tag] = true;
+        }
+    }
+
+    /**
+     * Clears every cached page that was rendered with any of these tags.
+     *
+     * @param string[] $tags
+     * @throws ErrorException
+     */
+    public function clearCacheByTags(array $tags): void
+    {
+        $urls = [];
+
+        foreach ($tags as $tag) {
+            $path = $this->cacheTagPath($tag);
+            // Moving the file first means a page tagged from here on starts a new list
+            $claimed = $path . '.' . uniqid('', true);
+            if (!is_file($path) || !@rename($path, $claimed)) {
+                continue;
+            }
+
+            foreach (file($claimed, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
+                [$siteId, $url] = explode(' ', $line, 2);
+                $urls[$url] = (int)$siteId;
+            }
+
+            FileHelper::unlink($claimed);
+        }
+
+        if (count($urls) > 0) {
+            $this->clearCacheByUrls($urls);
+        }
+    }
+
+    private function saveCacheTags(string $url, int $siteId): void
+    {
+        $line = $siteId . ' ' . $url . "\n";
+
+        foreach (array_keys($this->pageTags) as $tag) {
+            $path = $this->cacheTagPath($tag);
+            if (is_file($path) && str_contains((string)file_get_contents($path), $line)) {
+                continue;
+            }
+            FileHelper::writeToFile($path, $line, ['append' => true, 'lock' => false]);
+        }
+    }
+
+    private function cacheTagPath(string $tag): string
+    {
+        return $this->cacheBasePath . DIRECTORY_SEPARATOR . self::CACHE_TAGS_FOLDER . DIRECTORY_SEPARATOR . sha1($tag);
+    }
+
+    /**
      * @throws ErrorException
      */
     public function clearCacheByUrls($urls = [], $siteUrl = ''): void
     {
-        $siteUrl = $siteUrl ?? Craft::$app->getSites()->getSiteById(1)->baseUrl;
-        foreach ($urls as $url => $siteId) {
-            if ($url) {
-                $url = str_replace('__home__', '',  $url);
-                $path = $this->cacheFilePath($url, $siteUrl);
-                if ($path) {
-                    $this->delete($path);
-                    if (basename($path) === 'index.html') {
-                        $this->deletePaginationPages(dirname($path));
-                    }
-                }
-            }
+        $sites = Craft::$app->getSites();
+
+        // Accept a plain list of URLs as well as url => siteId
+        if (array_is_list($urls)) {
+            $urls = array_fill_keys(array_filter($urls), null);
         }
 
-        Toolkit::getInstance()->cloudflareService->purgeUrls(array_keys($urls));
+        $purgeUrls = [];
+
+        foreach ($urls as $url => $siteId) {
+            if (!$url) {
+                continue;
+            }
+
+            $site = ($siteId ? $sites->getSiteById($siteId, true) : null) ?? $sites->getPrimarySite();
+            $url = str_replace('__home__', '', $url);
+
+            // Cloudflare only accepts full URLs
+            if (str_starts_with($url, '/')) {
+                $url = UrlHelper::siteUrl(ltrim($url, '/'), null, null, $site->id);
+            }
+
+            $path = $this->cacheFilePath($url, $siteUrl ?: $site->baseUrl);
+            if ($path) {
+                $this->delete($path);
+                if (basename($path) === 'index.html') {
+                    $this->deletePaginationPages(dirname($path));
+                }
+            }
+
+            $purgeUrls[] = $url;
+        }
+
+        Toolkit::getInstance()->cloudflareService->purgeUrls($purgeUrls);
     }
 
     /**
@@ -340,13 +509,31 @@ class CacheService
 
                 $handle = $element::class === $shopifyProductElementClass ? 'shopifyProduct' : ($element->section->handle ?? ($element->type->handle ?? null));
                 if ($handle && isset($cacheRelations[$handle])) {
-                    if ($cacheRelations[$handle] === 'all') {
+                    $rule = $cacheRelations[$handle];
+                    if ($rule instanceof Closure) {
+                        $rule = $rule($element);
+                    }
+
+                    if ($rule === 'all') {
                         $this->clearAllCache();
                         return;
                     }
 
-                    $handles = array_filter($cacheRelations[$handle], fn ($item) => !str_starts_with($item, '/'));
-                    $uris = array_filter($cacheRelations[$handle], fn ($item) => str_starts_with($item, '/'));
+                    $rule = (array)$rule;
+                    $handles = array_filter($rule, fn ($item) => !str_starts_with($item, '/') && !str_starts_with($item, '#'));
+                    $uris = array_filter($rule, fn ($item) => str_starts_with($item, '/') && !str_ends_with($item, '/*'));
+                    $wildcards = array_filter($rule, fn ($item) => str_starts_with($item, '/') && str_ends_with($item, '/*'));
+                    $tags = array_filter($rule, fn ($item) => str_starts_with($item, '#'));
+
+                    // Tagged pages can belong to any site, so they clear by their own site
+                    $this->clearCacheByTags(array_map(fn ($tag) => substr($tag, 1), $tags));
+
+                    foreach ($wildcards as $wildcard) {
+                        foreach ($this->clearCacheUnder($wildcard, $site->baseUrl) as $url) {
+                            $urls->put($url, $element->siteId);
+                        }
+                    }
+
                     // A rule can name a section or an entry type
                     $queries = [Entry::find()->section($handles), Entry::find()->type($handles)];
                     if ($productElement) {
@@ -392,10 +579,61 @@ class CacheService
         );
     }
 
+    /**
+     * Deletes a page and everything cached below it, for a rule like `/shop/*`.
+     *
+     * @return string[] The deleted URLs, when they're needed for a Cloudflare purge
+     */
+    private function clearCacheUnder(string $wildcard, string $siteUrl): array
+    {
+        $host = preg_replace('/^(http|https):\/\//i', '', $siteUrl);
+        $root = FileHelper::normalizePath($this->cacheBasePath . DIRECTORY_SEPARATOR . $host);
+        $path = FileHelper::normalizePath($root . DIRECTORY_SEPARATOR . substr($wildcard, 0, -1));
+
+        if (!is_dir($path) || !str_starts_with($path . DIRECTORY_SEPARATOR, $root . DIRECTORY_SEPARATOR)) {
+            return [];
+        }
+
+        $urls = $this->getCachedUrlsForPurge($path);
+        FileHelper::removeDirectory($path);
+
+        return $urls;
+    }
+
+    /**
+     * Gets the URLs of cached files in a directory, if Cloudflare needs to be told about them.
+     *
+     * @return string[]
+     */
+    private function getCachedUrlsForPurge(string $path): array
+    {
+        if (!Toolkit::getInstance()->cloudflareService->enabled || !is_dir($path)) {
+            return [];
+        }
+
+        $trailingSlash = Craft::$app->getConfig()->getGeneral()->addTrailingSlashesToUrls;
+        $prefixLength = strlen($this->cacheBasePath) + 1;
+        $urls = [];
+
+        foreach (FileHelper::findFiles($path, ['except' => [self::CACHE_TAGS_FOLDER . '/']]) as $file) {
+            $url = substr($file, $prefixLength);
+            if (basename($url) === 'index.html') {
+                $url = dirname($url);
+                // A path with no slash is a site's homepage
+                $url .= $trailingSlash || !str_contains($url, '/') ? '/' : '';
+            }
+            $urls[] = 'https://' . $url;
+        }
+
+        return $urls;
+    }
+
     public function clearAllCache(): void
     {
         try {
+            $urls = $this->getCachedUrlsForPurge($this->cacheBasePath);
             FileHelper::removeDirectory($this->cacheBasePath);
+            Toolkit::getInstance()->cloudflareService->purgeUrls($urls);
         } catch (ErrorException $exception) {
             Craft::$app->log->logger->log($exception->getMessage(), 'warning', 'static-cache');
         }
