@@ -29,8 +29,19 @@ class ClearCacheJob extends BaseJob implements RetryableJobInterface
 
     public function execute($queue): void
     {
+        // Delete this first, so a save made while the job runs queues a new job
+        if ($this->mutexKey) {
+            Craft::$app->getCache()->delete($this->mutexKey);
+        }
+
         if ($this->elementId) {
-            $elements = $this->elementClass::find()->id($this->elementId)->siteId('*')->all();
+            // Include disabled and trashed elements, since their pages need clearing too
+            $elements = $this->elementClass::find()
+                ->id($this->elementId)
+                ->siteId('*')
+                ->status(null)
+                ->trashed(null)
+                ->all();
             foreach ($elements as $element) {
                 if ($element) {
                     Toolkit::getInstance()->cacheService->clearCacheByElement($element);
@@ -40,11 +51,6 @@ class ClearCacheJob extends BaseJob implements RetryableJobInterface
             Toolkit::getInstance()->cacheService->clearCacheByUrls($this->urls);
         } else {
             Toolkit::getInstance()->cacheService->clearAllCache();
-        }
-
-        if ($this->mutexKey) {
-            $mutex = Craft::$app->getMutex();
-            $mutex->release($this->mutexKey);
         }
     }
 

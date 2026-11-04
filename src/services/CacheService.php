@@ -9,16 +9,20 @@ use alexbrukhty\crafttoolkit\utilities\CacheUtility;
 use alexbrukhty\crafttoolkit\models\Settings;
 use Craft;
 use craft\base\Element;
+use craft\base\ElementInterface;
 use craft\db\Table;
 use craft\elements\Entry;
 use craft\elements\Asset;
+use craft\elements\db\ElementQueryInterface;
 use craft\errors\SiteNotFoundException;
 use craft\events\RegisterCacheOptionsEvent;
 use craft\events\RegisterComponentTypesEvent;
 use craft\helpers\App;
 use craft\helpers\ElementHelper;
 use craft\helpers\FileHelper;
+use craft\helpers\Html;
 use craft\helpers\Queue;
+use craft\helpers\UrlHelper;
 use craft\services\Elements;
 use craft\services\Utilities;
 use craft\utilities\ClearCaches;
@@ -37,8 +41,15 @@ use Illuminate\Support\Collection;
 
 class CacheService
 {
+    private const CLEAR_JOB_KEY_PREFIX = 'toolkit:clear:';
+
+    // Short, because a rolled back save leaves the key behind with no job to delete it.
+    // If a job waits longer than this, the worst case is one duplicate job.
+    private const CLEAR_JOB_KEY_TTL = 60;
+
     private bool $enabled;
     private string $cacheBasePath;
+    private bool $isGuestRequest = false;
 
     public function __construct() {
         $this->enabled = $this->getSettings()->cacheEnabled ?? false;
@@ -54,13 +65,24 @@ class CacheService
     public function registerEvents(): void
     {
         if ($this->enabled) {
+            // Check this before headers go out, since it can open the session
+            Event::on(Response::class, ResponseAlias::EVENT_BEFORE_SEND,
+                function() {
+                    $request = Craft::$app->getRequest();
+                    $this->isGuestRequest = $request->getIsSiteRequest()
+                        && $request->getIsGet()
+                        && Craft::$app->getUser()->getIsGuest();
+                }
+            );
+
             Event::on(Response::class, ResponseAlias::EVENT_AFTER_SEND,
                 function(Event $event) {
                     /** @var Response $response */
                     $request = Craft::$app->getRequest();
                     $response = $event->sender;
 
-                    if (!$request->getIsSiteRequest()
+                    if (!$this->isGuestRequest
+                        || !$request->getIsSiteRequest()
                         || $request->getQueryString()
                         || !$request->getIsGet()
                         || $request->getIsConsoleRequest()
@@ -134,40 +156,7 @@ class CacheService
             foreach ($events as $event) {
                 Event::on(Elements::class, $event,
                     function(mixed $event) {
-                        /** @var Element $element */
-                        $element = $event->element;
-                        $cacheRelations = $this->getSettings()->cacheRelations ?? [];
-                        $additionalElementsToWatch = $this->getSettings()->additionalElementsToWatch ?? [];
-
-                        if (
-                            in_array($element::class, $additionalElementsToWatch, true)
-                            || (
-                                !ElementHelper::isDraftOrRevision($element)
-                                && !in_array($element->siteId, $this->getSettings()->excludeSiteIds ?? [], true)
-                                && (count($cacheRelations) > 0 || $element->url)
-                                && (
-                                    $element::class === Entry::class
-                                    || $element::class === 'craft\\commerce\\elements\\Product'
-                                    || $element::class === 'craft\\shopify\\elements\\Product'
-                                    || $element::class === Asset::class
-                                )
-                            )
-                        ) {
-                            $mutex = Craft::$app->getMutex();
-                            $all = $element::class === 'craft\\shopify\\elements\\Product';
-                            $lockKey = count($cacheRelations) > 0 && !$all ? 'clear:'.$element->id : 'clear:all';
-                            if ($mutex->acquire($lockKey)) {
-                                Queue::push(new ClearCacheJob(
-                                    $all ? [
-                                    'all' => true,
-                                    'mutexKey' => $lockKey,
-                                ] : [
-                                    'elementId' => $element->id,
-                                    'elementClass' => $element::class,
-                                    'mutexKey' => $lockKey,
-                                ]));
-                            }
-                        }
+                        $this->queueClearForElement($event->element);
                     }
                 );
             }
@@ -180,6 +169,54 @@ class CacheService
                 }
             );
         }
+    }
+
+    private function queueClearForElement(ElementInterface $element): void
+    {
+        $settings = $this->getSettings();
+        $cacheRelations = $settings->cacheRelations ?? [];
+
+        if (
+            ElementHelper::isDraftOrRevision($element)
+            || in_array($element->siteId, $settings->excludeSiteIds ?? [], true)
+        ) {
+            return;
+        }
+
+        $isWatched = in_array($element::class, $settings->additionalElementsToWatch ?? [], true)
+            || (
+                (count($cacheRelations) > 0 || $element->url)
+                && (
+                    $element::class === Entry::class
+                    || $element::class === 'craft\\commerce\\elements\\Product'
+                    || $element::class === 'craft\\shopify\\elements\\Product'
+                    || $element::class === Asset::class
+                )
+            );
+
+        if (!$isWatched) {
+            return;
+        }
+
+        $all = $element::class === 'craft\\shopify\\elements\\Product';
+        $clearAll = $all || count($cacheRelations) === 0;
+
+        // Saving a page can save many nested entries, which all resolve to the same page
+        $target = $clearAll ? $element : $element->getRootOwner();
+        $key = self::CLEAR_JOB_KEY_PREFIX . ($clearAll ? 'all' : $target->id);
+
+        if (!Craft::$app->getCache()->add($key, true, self::CLEAR_JOB_KEY_TTL)) {
+            return;
+        }
+
+        Queue::push(new ClearCacheJob($all ? [
+            'all' => true,
+            'mutexKey' => $key,
+        ] : [
+            'elementId' => $target->id,
+            'elementClass' => $target::class,
+            'mutexKey' => $key,
+        ]));
     }
 
     public function registerClearCaches(): void
@@ -261,11 +298,13 @@ class CacheService
                 $path = $this->cacheFilePath($url, $siteUrl);
                 if ($path) {
                     $this->delete($path);
+                    if (basename($path) === 'index.html') {
+                        $this->deletePaginationPages(dirname($path));
+                    }
                 }
             }
         }
 
-        $this->deletePaginationPages();
         Toolkit::getInstance()->cloudflareService->purgeUrls(array_keys($urls));
     }
 
@@ -285,12 +324,16 @@ class CacheService
         $cacheRelations = $this->getSettings()->cacheRelations;
 
         if (count($cacheRelations) > 0) {
-            $entries = Entry::find()->relatedTo($element)->collect();
-            $products = $productElement ? $productElement::find()->relatedTo($element)->collect() : Collection::make();
-            $shopifyProducts = $shopifyProductElement ? $shopifyProductElement::find()->relatedTo($element)->collect() : Collection::make();
-            foreach ($entries->merge($products)->merge($shopifyProducts)->all() as $e) {
-                if ($e->url) {
-                    $urls->put($e->url, $element->siteId);
+            $queries = [Entry::find()->relatedTo($element)];
+            if ($productElement) {
+                $queries[] = $productElement::find()->relatedTo($element);
+            }
+            if ($shopifyProductElement) {
+                $queries[] = $shopifyProductElement::find()->relatedTo($element);
+            }
+            foreach ($queries as $query) {
+                foreach ($this->getUrlsForQuery($query, $element->siteId) as $url) {
+                    $urls->put($url, $element->siteId);
                 }
             }
             if ($element::class !== Asset::class) {
@@ -308,12 +351,14 @@ class CacheService
 
                     $handles = array_filter($cacheRelations[$handle], fn ($item) => !str_starts_with($item, '/'));
                     $uris = array_filter($cacheRelations[$handle], fn ($item) => str_starts_with($item, '/'));
-                    $entries = Entry::find()->section($handles)->collect();
-                    $products = $productElement ? $productElement::find()->type($cacheRelations[$handle])->collect() : Collection::make();
+                    $queries = [Entry::find()->section($handles)];
+                    if ($productElement) {
+                        $queries[] = $productElement::find()->type($handles);
+                    }
 
-                    foreach ($entries->merge($products)->all() as $entry) {
-                        if ($entry->url) {
-                            $urls->put($entry->url, $element->siteId);
+                    foreach ($queries as $query) {
+                        foreach ($this->getUrlsForQuery($query, $element->siteId) as $url) {
+                            $urls->put($url, $element->siteId);
                         }
                     }
 
@@ -327,6 +372,27 @@ class CacheService
         } else {
             $this->clearAllCache();
         }
+    }
+
+    /**
+     * Gets element URLs for a site without loading the elements themselves.
+     *
+     * @return string[]
+     */
+    private function getUrlsForQuery(ElementQueryInterface $query, int $siteId): array
+    {
+        $uris = $query
+            ->siteId($siteId)
+            ->uri(':notempty:')
+            ->select(['elements_sites.uri'])
+            ->column();
+
+        return array_map(
+            fn(string $uri) => Html::encodeSpaces(
+                UrlHelper::siteUrl($uri === Element::HOMEPAGE_URI ? '' : $uri, null, null, $siteId)
+            ),
+            $uris
+        );
     }
 
     public function clearAllCache(): void
@@ -357,23 +423,21 @@ class CacheService
     }
 
     /**
+     * Deletes the cached pagination pages directly under a page's cache directory.
+     *
      * @throws ErrorException
      */
-    public function deletePaginationPages(): int
+    private function deletePaginationPages(string $path): void
     {
-        $path = $this->cacheBasePath;
         if (!is_dir($path)) {
-            return 0;
+            return;
         }
-        $pages = FileHelper::findDirectories($path);
-        $pages = array_filter($pages, function ($p) {
-            return preg_match('#/p\d+$#', $p) === 1;
-        });
+        $pages = FileHelper::findDirectories($path, ['recursive' => false]);
         foreach ($pages as $page) {
-            FileHelper::removeDirectory($page);
+            if (preg_match('#/p\d+$#', $page) === 1) {
+                FileHelper::removeDirectory($page);
+            }
         }
-
-        return count($pages);
     }
 
     /**
