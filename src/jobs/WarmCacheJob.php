@@ -10,7 +10,7 @@ use yii\queue\RetryableJobInterface;
 
 class WarmCacheJob extends BaseBatchedJob implements RetryableJobInterface
 {
-    public string $mutexKey = 'warmer';
+    public array $urls = [];
     public function getTtr(): int
     {
         return 600;
@@ -23,7 +23,7 @@ class WarmCacheJob extends BaseBatchedJob implements RetryableJobInterface
 
     public function loadData(): Batchable
     {
-        $urls = Toolkit::getInstance()->cacheService->getUrlsToWarm();
+        $urls = count($this->urls) ? $this->urls : Toolkit::getInstance()->cacheService->getUrlsToWarm();
         return new DataBatcher(array_chunk($urls, 5));
     }
 
