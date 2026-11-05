@@ -24,12 +24,12 @@ class WarmCacheJob extends BaseBatchedJob implements RetryableJobInterface
     public function loadData(): Batchable
     {
         $urls = count($this->urls) ? $this->urls : Toolkit::getInstance()->cacheService->getUrlsToWarm();
-        return new DataBatcher(array_chunk($urls, 5));
+        return new DataBatcher($urls);
     }
 
     public function processItem(mixed $item): void
     {
-        Toolkit::getInstance()->cacheService->warmUrls($item, 5)->wait();
+        Toolkit::getInstance()->cacheService->warmUrls([$item], 1)->wait();
     }
 
     protected function defaultDescription(): ?string
