@@ -489,6 +489,10 @@ class CacheService
         $cacheRelations = $this->getSettings()->cacheRelations;
 
         if (count($cacheRelations) > 0) {
+            foreach ($this->getNestedOwnerUrls(Entry::find()->relatedTo($element), $element->siteId) as $url) {
+                $urls->put($url, $element->siteId);
+            }
+
             $queries = [Entry::find()->relatedTo($element)];
             if ($productElement) {
                 $queries[] = $productElement::find()->relatedTo($element);
@@ -556,6 +560,31 @@ class CacheService
         } else {
             $this->clearAllCache();
         }
+    }
+
+    /**
+     * Nested entries (Matrix, CKEditor) have no URL of their own, so this resolves them to the page they live on.
+     *
+     * @return string[]
+     */
+    private function getNestedOwnerUrls(ElementQueryInterface $query, int $siteId): array
+    {
+        $urls = [];
+        /** @var Entry[] $entries */
+        $entries = $query
+            ->siteId($siteId)
+            ->uri(':empty:')
+            ->andWhere(['not', ['entries.primaryOwnerId' => null]])
+            ->all();
+
+        foreach ($entries as $entry) {
+            $url = $entry->getRootOwner()->getUrl();
+            if ($url) {
+                $urls[$url] = true;
+            }
+        }
+
+        return array_keys($urls);
     }
 
     /**
