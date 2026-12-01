@@ -19,7 +19,7 @@ Do not include "Test plan" sections in PR descriptions.
 
 ## Release impact
 
-There are no tags. About two dozen sites in `/Users/bru/Sites/` require `dev-master`, so anything pushed to `master` reaches each of them on its next `composer update`. One site (`jasmax`) uses `dev-craft-4` from the `craft-4` branch.
+There are no tags. About two dozen sites in `/Users/bru/Sites/` require `dev-master`, so anything pushed to `master` reaches each of them on its next `composer update`. No site currently installs the `craft-4` branch.
 
 Treat changes to settings, Twig function signatures, console commands, and cache behavior as breaking unless they stay backward compatible. New settings need defaults that leave existing sites unchanged.
 

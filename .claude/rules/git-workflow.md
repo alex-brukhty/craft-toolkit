@@ -1,6 +1,6 @@
 # Git Workflow
 
-- Default branch is `master`, and pushing to it reaches consuming sites (see "Release impact" in `CLAUDE.md`). `dev` and `craft-4` also exist. `craft-4` is what `jasmax` installs.
+- Default branch is `master`, and pushing to it reaches consuming sites (see "Release impact" in `CLAUDE.md`). `dev` and `craft-4` also exist, but no site installs them.
 - Commit subjects are short and lowercase, describing the change: `cf cache purge fix`, `clear cache job fix`. Not conventional commits.
 - Subject line only for most commits. Add a body only when the why isn't obvious.
 - No AI attribution in commit messages. No "Co-Authored-By" lines referencing AI tools.
