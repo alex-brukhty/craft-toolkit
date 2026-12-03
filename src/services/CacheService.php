@@ -441,6 +441,10 @@ class CacheService
             $urls = array_fill_keys(array_filter($urls), null);
         }
 
+        if (App::devMode()) {
+            Craft::info('Clearing cache for site url ' . json_encode($urls, JSON_PRETTY_PRINT), 'toolkit');
+        }
+
         $purgeUrls = [];
 
         foreach ($urls as $url => $siteId) {
