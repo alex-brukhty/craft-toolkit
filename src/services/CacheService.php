@@ -237,8 +237,6 @@ class CacheService
     private function shouldClearForElement(ElementInterface $element): bool
     {
         $settings = $this->getSettings();
-        $cacheRelations = $settings->cacheRelations ?? [];
-
         if (
             ElementHelper::isDraftOrRevision($element)
             || in_array($element->siteId, $settings->excludeSiteIds ?? [], true)
@@ -249,7 +247,7 @@ class CacheService
 
         return in_array($element::class, $settings->additionalElementsToWatch ?? [], true)
             || (
-                (count($cacheRelations) > 0 || $element->url)
+                ($this->usesRelations() || $element->url)
                 && (
                     $element::class === Entry::class
                     || $element::class === 'craft\\commerce\\elements\\Product'
@@ -284,8 +282,7 @@ class CacheService
             return;
         }
 
-        $cacheRelations = $this->getSettings()->cacheRelations ?? [];
-        $clearAll = count($cacheRelations) === 0;
+        $clearAll = !$this->usesRelations();
 
         // Saving a page can save many nested entries, which all resolve to the same page
         $target = $clearAll ? $element : $element->getRootOwner();
@@ -488,7 +485,7 @@ class CacheService
         $shopifyProductElement = class_exists($shopifyProductElementClass) ? $shopifyProductElementClass : null;
         $cacheRelations = $this->getSettings()->cacheRelations;
 
-        if (count($cacheRelations) > 0) {
+        if ($this->usesRelations()) {
             foreach ($this->getNestedOwnerUrls(Entry::find()->relatedTo($element), $element->siteId) as $url) {
                 $urls->put($url, $element->siteId);
             }
@@ -511,19 +508,14 @@ class CacheService
                     $urls->put($url, $element->siteId);
                 }
 
-                $handle = $element::class === $shopifyProductElementClass ? 'shopifyProduct' : ($element->section->handle ?? ($element->type->handle ?? null));
-                if ($handle && isset($cacheRelations[$handle])) {
-                    $rule = $cacheRelations[$handle];
-                    if ($rule instanceof Closure) {
-                        $rule = $rule($element);
-                    }
+                // `true` clears related pages only, with no rules
+                $rule = is_array($cacheRelations) ? $this->getRelationRule($element, $cacheRelations) : [];
+                if ($rule === 'all') {
+                    $this->clearAllCache();
+                    return;
+                }
 
-                    if ($rule === 'all') {
-                        $this->clearAllCache();
-                        return;
-                    }
-
-                    $rule = (array)$rule;
+                if (count($rule) > 0) {
                     $handles = array_filter($rule, fn ($item) => !str_starts_with($item, '/') && !str_starts_with($item, '#'));
                     $uris = array_filter($rule, fn ($item) => str_starts_with($item, '/') && !str_ends_with($item, '/*'));
                     $wildcards = array_filter($rule, fn ($item) => str_starts_with($item, '/') && str_ends_with($item, '/*'));
@@ -538,10 +530,29 @@ class CacheService
                         }
                     }
 
-                    // A rule can name a section or an entry type
-                    $queries = [Entry::find()->section($handles), Entry::find()->type($handles)];
-                    if ($productElement) {
-                        $queries[] = $productElement::find()->type($handles);
+                    // `section:news` and `type:news` name one or the other, a bare `news` names both
+                    $sectionHandles = [];
+                    $typeHandles = [];
+                    foreach ($handles as $handle) {
+                        if (str_starts_with($handle, 'section:')) {
+                            $sectionHandles[] = substr($handle, 8);
+                        } elseif (str_starts_with($handle, 'type:')) {
+                            $typeHandles[] = substr($handle, 5);
+                        } else {
+                            $sectionHandles[] = $handle;
+                            $typeHandles[] = $handle;
+                        }
+                    }
+
+                    $queries = [];
+                    if (count($sectionHandles) > 0) {
+                        $queries[] = Entry::find()->section($sectionHandles);
+                    }
+                    if (count($typeHandles) > 0) {
+                        $queries[] = Entry::find()->type($typeHandles);
+                        if ($productElement) {
+                            $queries[] = $productElement::find()->type($typeHandles);
+                        }
                     }
 
                     foreach ($queries as $query) {
@@ -560,6 +571,61 @@ class CacheService
         } else {
             $this->clearAllCache();
         }
+    }
+
+    /**
+     * Whether saving an element clears its own and related pages, rather than the whole cache.
+     */
+    private function usesRelations(): bool
+    {
+        $cacheRelations = $this->getSettings()->cacheRelations;
+
+        return $cacheRelations === true || (is_array($cacheRelations) && count($cacheRelations) > 0);
+    }
+
+    /**
+     * Collects the `cacheRelations` rules that match an element: `section:<handle>`, `type:<handle>`,
+     * and the bare key (its section handle, else its type handle, or `shopifyProduct`).
+     *
+     * @return string|string[] `'all'`, or the merged rule items
+     */
+    private function getRelationRule(ElementInterface $element, array $cacheRelations): string|array
+    {
+        $sectionHandle = $element->section->handle ?? null;
+        $typeHandle = $element->type->handle ?? null;
+
+        $keys = [];
+        if ($element::class === 'craft\\shopify\\elements\\Product') {
+            $keys[] = 'shopifyProduct';
+        } else {
+            $keys[] = $sectionHandle ?? $typeHandle;
+            if ($sectionHandle) {
+                $keys[] = 'section:' . $sectionHandle;
+            }
+            if ($typeHandle) {
+                $keys[] = 'type:' . $typeHandle;
+            }
+        }
+
+        $items = [];
+        foreach (array_unique(array_filter($keys)) as $key) {
+            if (!isset($cacheRelations[$key])) {
+                continue;
+            }
+
+            $rule = $cacheRelations[$key];
+            if ($rule instanceof Closure) {
+                $rule = $rule($element);
+            }
+
+            if ($rule === 'all') {
+                return 'all';
+            }
+
+            array_push($items, ...(array)$rule);
+        }
+
+        return array_values(array_unique($items));
     }
 
     /**

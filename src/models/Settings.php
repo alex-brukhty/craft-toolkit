@@ -16,11 +16,21 @@ class Settings extends Model
     public array $cacheInclude = [];
     public array $cacheExclude = [];
     /**
-     * What to clear when an element is saved, keyed by its section handle, its type handle,
-     * or `shopifyProduct`. The element's own page and pages related to it always clear.
+     * What to clear when an element is saved. The element's own page and pages related to it always clear.
+     * Empty (or `false`) clears the whole cache instead. `true` clears the element's own and related pages,
+     * with no extra rules.
+     *
+     * A key is one of:
+     * - `'section:news'`: entries in the `news` section
+     * - `'type:news'`: entries of the `news` entry type, or Commerce products of that product type
+     * - `'news'`: the element's section handle, or its type handle when it has no section
+     * - `'shopifyProduct'`: Shopify products
+     * Every key that matches applies, so an entry can pick up both a `section:` and a `type:` rule.
      *
      * A value is `'all'`, or an array of any of these:
-     * - a section or entry type handle: `'news'`
+     * - entries in a section: `'section:news'`
+     * - entries of an entry type, or Commerce products of a product type: `'type:news'`
+     * - a bare handle, matched against both sections and types: `'news'`
      * - a URI: `'/about'`
      * - a page and everything cached below it: `'/shop/*'`
      * - pages a template tagged with `{% do cacheTag('listing') %}`: `'#listing'`
@@ -28,7 +38,7 @@ class Settings extends Model
      * A value can also be a closure that receives the element and returns either of those:
      * `fn($product) => in_array('Donate', $product->tags) ? 'all' : ['/shop/*']`
      */
-    public array $cacheRelations = [];
+    public array|bool $cacheRelations = [];
     public array $additionalElementsToWatch = [];
     public array $excludeSiteIds = [];
     public string $cacheBasePath = '@webroot/static';
