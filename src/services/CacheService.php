@@ -38,6 +38,7 @@ use yii\base\ErrorException;
 use yii\base\Event;
 use yii\base\Exception;
 use yii\base\InvalidArgumentException;
+use yii\caching\TagDependency;
 use yii\db\Query;
 use yii\web\Response as ResponseAlias;
 use Illuminate\Support\Collection;
@@ -52,7 +53,17 @@ class CacheService
 
     private const MAX_URI_LENGTH = 255;
 
-    private const CACHE_TAGS_FOLDER = '.tags';
+    private const CACHE_TAG_KEY_PREFIX = 'toolkit:tag:';
+
+    // Invalidates every tag list at once, when the whole page cache is cleared
+    private const CACHE_TAG_DEPENDENCY = 'toolkit:tags';
+
+    // Seconds to wait for another request to finish updating a tag's page list
+    private const CACHE_TAG_LOCK_TIMEOUT = 5;
+
+    // Where tags were kept before they moved to the data cache. Left out of file scans
+    // until the folder goes with the next full cache clear.
+    private const LEGACY_CACHE_TAGS_FOLDER = '.tags';
 
     private bool $enabled;
     private string $cacheBasePath;
@@ -388,22 +399,20 @@ class CacheService
      */
     public function clearCacheByTags(array $tags): void
     {
+        $cache = Craft::$app->getCache();
         $urls = [];
 
         foreach ($tags as $tag) {
-            $path = $this->cacheTagPath($tag);
-            // Moving the file first means a page tagged from here on starts a new list
-            $claimed = $path . '.' . uniqid('', true);
-            if (!is_file($path) || !@rename($path, $claimed)) {
-                continue;
-            }
+            // Taking the list under the lock means a page tagged from here on starts a new one
+            $pages = $this->withCacheTagLock($tag, function(string $key) use ($cache) {
+                $pages = $cache->get($key);
+                $cache->delete($key);
+                return $pages;
+            });
 
-            foreach (file($claimed, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
-                [$siteId, $url] = explode(' ', $line, 2);
-                $urls[$url] = (int)$siteId;
+            if (is_array($pages)) {
+                $urls += $pages;
             }
-
-            FileHelper::unlink($claimed);
         }
 
         if (count($urls) > 0) {
@@ -413,20 +422,43 @@ class CacheService
 
     private function saveCacheTags(string $url, int $siteId): void
     {
-        $line = $siteId . ' ' . $url . "\n";
+        $cache = Craft::$app->getCache();
 
         foreach (array_keys($this->pageTags) as $tag) {
-            $path = $this->cacheTagPath($tag);
-            if (is_file($path) && str_contains((string)file_get_contents($path), $line)) {
-                continue;
-            }
-            FileHelper::writeToFile($path, $line, ['append' => true, 'lock' => false]);
+            $this->withCacheTagLock($tag, function(string $key) use ($cache, $url, $siteId) {
+                $pages = $cache->get($key);
+                $pages = is_array($pages) ? $pages : [];
+
+                if (($pages[$url] ?? null) === $siteId) {
+                    return;
+                }
+
+                $pages[$url] = $siteId;
+                // No expiry, since the pages stay cached until they're cleared
+                $cache->set($key, $pages, 0, new TagDependency(['tags' => self::CACHE_TAG_DEPENDENCY]));
+            });
         }
     }
 
-    private function cacheTagPath(string $tag): string
+    /**
+     * Runs a read-modify-write on a tag's page list while holding its lock, so parallel
+     * requests don't drop each other's pages. Returns null if the lock wasn't acquired.
+     */
+    private function withCacheTagLock(string $tag, Closure $callback): mixed
     {
-        return $this->cacheBasePath . DIRECTORY_SEPARATOR . self::CACHE_TAGS_FOLDER . DIRECTORY_SEPARATOR . sha1($tag);
+        $key = self::CACHE_TAG_KEY_PREFIX . sha1($tag);
+        $mutex = Craft::$app->getMutex();
+
+        if (!$mutex->acquire($key, self::CACHE_TAG_LOCK_TIMEOUT)) {
+            Craft::warning("Could not lock cache tag \"$tag\"", 'static-cache');
+            return null;
+        }
+
+        try {
+            return $callback($key);
+        } finally {
+            $mutex->release($key);
+        }
     }
 
     /**
@@ -714,7 +746,7 @@ class CacheService
         $prefixLength = strlen($this->cacheBasePath) + 1;
         $urls = [];
 
-        foreach (FileHelper::findFiles($path, ['except' => [self::CACHE_TAGS_FOLDER . '/']]) as $file) {
+        foreach (FileHelper::findFiles($path, ['except' => [self::LEGACY_CACHE_TAGS_FOLDER . '/']]) as $file) {
             $url = substr($file, $prefixLength);
             if (basename($url) === 'index.html') {
                 $url = dirname($url);
@@ -732,6 +764,7 @@ class CacheService
         try {
             $urls = $this->getCachedUrlsForPurge($this->cacheBasePath);
             FileHelper::removeDirectory($this->cacheBasePath);
+            TagDependency::invalidate(Craft::$app->getCache(), self::CACHE_TAG_DEPENDENCY);
             Toolkit::getInstance()->getCdnPurger()?->purgeUrls($urls);
         } catch (ErrorException $exception) {
             Craft::$app->log->logger->log($exception->getMessage(), 'warning', 'static-cache');
