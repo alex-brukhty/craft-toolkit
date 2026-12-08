@@ -2,6 +2,8 @@
 
 namespace alexbrukhty\crafttoolkit;
 
+use alexbrukhty\crafttoolkit\services\AzureFrontDoorService;
+use alexbrukhty\crafttoolkit\services\CdnPurgerInterface;
 use alexbrukhty\crafttoolkit\services\CloudflareService;
 use Craft;
 use alexbrukhty\crafttoolkit\services\CacheService;
@@ -23,6 +25,7 @@ use craft\base\Plugin;
  * @property-read AnalyticsService $analyticsService
  * @property-read MailchimpService $mailchimpService
  * @property-read CloudflareService $cloudflareService
+ * @property-read AzureFrontDoorService $azureFrontDoorService
  */
 class Toolkit extends Plugin
 {
@@ -37,6 +40,7 @@ class Toolkit extends Plugin
                 'analyticsService' => ['class' => AnalyticsService::class],
                 'mailchimpService' => ['class' => MailchimpService::class],
                 'cloudflareService' => ['class' => CloudflareService::class],
+                'azureFrontDoorService' => ['class' => AzureFrontDoorService::class],
             ],
         ];
     }
@@ -55,6 +59,18 @@ class Toolkit extends Plugin
         });
     }
 
+    /**
+     * The CDN selected by the `cdnPurgeProvider` setting, or null when CDN purging is off.
+     */
+    public function getCdnPurger(): ?CdnPurgerInterface
+    {
+        return match ($this->getSettings()->getCdnPurgeProvider()) {
+            Settings::CDN_PURGE_CLOUDFLARE => $this->cloudflareService,
+            Settings::CDN_PURGE_AZURE_FRONT_DOOR => $this->azureFrontDoorService,
+            default => null,
+        };
+    }
+
     protected function createSettingsModel(): ?Model
     {
         return Craft::createObject(Settings::class);
@@ -67,9 +83,7 @@ class Toolkit extends Plugin
 
         if (Craft::$app->getRequest()->getIsCpRequest()) {
             $this->cacheService->registerClearCaches();
-            if ($this->cloudflareService->enabled) {
-                $this->cloudflareService->registerClearCaches();
-            }
+            $this->getCdnPurger()?->registerClearCaches();
         }
     }
 }

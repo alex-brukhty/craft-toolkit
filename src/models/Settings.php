@@ -12,6 +12,8 @@ class Settings extends Model
     public const TRANSFORMER_IMAGE_WSRV = 'wsrvImage';
     public const TRANSFORMER_IMAGE_CLOUDFLARE = 'cloudflareImage';
     public const TRANSFORMER_VIDEO_CLOUDFLARE = 'cloudflareVideo';
+    public const CDN_PURGE_CLOUDFLARE = 'cloudflare';
+    public const CDN_PURGE_AZURE_FRONT_DOOR = 'azureFrontDoor';
     public bool $cacheEnabled = false;
     public array $cacheInclude = [];
     public array $cacheExclude = [];
@@ -42,10 +44,25 @@ class Settings extends Model
     public array $additionalElementsToWatch = [];
     public array $excludeSiteIds = [];
     public string $cacheBasePath = '@webroot/static';
+    /**
+     * CDN that page cache clears are passed on to: `'cloudflare'`, `'azureFrontDoor'`, or empty for none.
+     */
+    public string $cdnPurgeProvider = '';
     public string $cloudflareToken = '';
     public string $cloudflareZone = '';
     public string $cloudflareDomain = '';
+    /**
+     * @deprecated Use `'cdnPurgeProvider' => 'cloudflare'`. Still honoured when `cdnPurgeProvider` is empty.
+     */
     public bool $cloudflareEnabled = false;
+    // Azure Front Door Standard/Premium, authenticated as an app registration. All accept `$ENV_VAR` values.
+    public string $azureTenantId = '';
+    public string $azureClientId = '';
+    public string $azureClientSecret = '';
+    public string $azureSubscriptionId = '';
+    public string $azureResourceGroup = '';
+    public string $azureFrontDoorProfile = '';
+    public string $azureFrontDoorEndpoint = '';
     public bool $imageTransformEnabled = false;
     public bool $videoTransformEnabled = false;
     public array $videoTransforms = [];
@@ -62,4 +79,13 @@ class Settings extends Model
     public string $mailchimpApiKey = '';
     public string $mailchimpListId = '';
     public string $mailchimpHoneypotFieldHandle = 'zipCode';
+
+    public function getCdnPurgeProvider(): ?string
+    {
+        if ($this->cdnPurgeProvider) {
+            return $this->cdnPurgeProvider;
+        }
+
+        return $this->cloudflareEnabled ? self::CDN_PURGE_CLOUDFLARE : null;
+    }
 }

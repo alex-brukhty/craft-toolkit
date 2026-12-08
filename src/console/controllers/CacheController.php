@@ -36,6 +36,29 @@ class CacheController extends Controller
         return ExitCode::OK;
     }
 
+    /**
+     * Purges everything the configured CDN has cached.
+     */
+    public function actionPurgeCdn(): int
+    {
+        $purger = Toolkit::getInstance()->getCdnPurger();
+
+        if (!$purger) {
+            $this->stderr('No CDN purge provider is configured' . PHP_EOL, BaseConsole::FG_RED);
+            return ExitCode::CONFIG;
+        }
+
+        $result = $purger->purgeEverything();
+
+        if (!$result || ($result->success ?? false) === false) {
+            $this->stderr('CDN purge failed, see the logs' . PHP_EOL, BaseConsole::FG_RED);
+            return ExitCode::UNSPECIFIED_ERROR;
+        }
+
+        $this->stdout('CDN purge requested' . PHP_EOL, BaseConsole::FG_YELLOW);
+        return ExitCode::OK;
+    }
+
     public function actionPurgeCloudflare()
     {
         Toolkit::getInstance()->cloudflareService->purgeAllPage();

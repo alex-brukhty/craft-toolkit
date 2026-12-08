@@ -455,7 +455,7 @@ class CacheService
             $site = ($siteId ? $sites->getSiteById($siteId, true) : null) ?? $sites->getPrimarySite();
             $url = str_replace('__home__', '', $url);
 
-            // Cloudflare only accepts full URLs
+            // CDN purgers take full URLs
             if (str_starts_with($url, '/')) {
                 $url = UrlHelper::siteUrl(ltrim($url, '/'), null, null, $site->id);
             }
@@ -471,7 +471,7 @@ class CacheService
             $purgeUrls[] = $url;
         }
 
-        Toolkit::getInstance()->cloudflareService->purgeUrls($purgeUrls);
+        Toolkit::getInstance()->getCdnPurger()?->purgeUrls($purgeUrls);
     }
 
     /**
@@ -681,7 +681,7 @@ class CacheService
     /**
      * Deletes a page and everything cached below it, for a rule like `/shop/*`.
      *
-     * @return string[] The deleted URLs, when they're needed for a Cloudflare purge
+     * @return string[] The deleted URLs, when they're needed for a CDN purge
      */
     private function clearCacheUnder(string $wildcard, string $siteUrl): array
     {
@@ -700,13 +700,13 @@ class CacheService
     }
 
     /**
-     * Gets the URLs of cached files in a directory, if Cloudflare needs to be told about them.
+     * Gets the URLs of cached files in a directory, if a CDN needs to be told about them.
      *
      * @return string[]
      */
     private function getCachedUrlsForPurge(string $path): array
     {
-        if (!Toolkit::getInstance()->cloudflareService->enabled || !is_dir($path)) {
+        if (!Toolkit::getInstance()->getCdnPurger() || !is_dir($path)) {
             return [];
         }
 
@@ -732,7 +732,7 @@ class CacheService
         try {
             $urls = $this->getCachedUrlsForPurge($this->cacheBasePath);
             FileHelper::removeDirectory($this->cacheBasePath);
-            Toolkit::getInstance()->cloudflareService->purgeUrls($urls);
+            Toolkit::getInstance()->getCdnPurger()?->purgeUrls($urls);
         } catch (ErrorException $exception) {
             Craft::$app->log->logger->log($exception->getMessage(), 'warning', 'static-cache');
         }

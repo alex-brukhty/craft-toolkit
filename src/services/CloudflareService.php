@@ -15,7 +15,7 @@ use GuzzleHttp\Exception\RequestException;
 use vipnytt\SitemapParser\Exceptions\SitemapParserException;
 use yii\base\Event;
 
-class CloudflareService
+class CloudflareService implements CdnPurgerInterface
 {
     public const API_BASE_URL = 'https://api.cloudflare.com/client/v4/';
 
@@ -33,7 +33,7 @@ class CloudflareService
 
     public function __construct()
     {
-        $this->enabled = $this->getSettings()->cloudflareEnabled ?? false;
+        $this->enabled = $this->getSettings()->getCdnPurgeProvider() === Settings::CDN_PURGE_CLOUDFLARE;
         $this->token = $this->getSettings()->cloudflareToken ?? '';
         $this->zone = $this->getSettings()->cloudflareZone ?? '';
     }
@@ -122,6 +122,11 @@ class CloudflareService
         }
     }
 
+    public function purgeEverything(): mixed
+    {
+        return $this->purgeZoneCache();
+    }
+
     public function purgeUrls(array $urls = []): mixed
     {
         if (!$this->getClient() || count($urls) === 0) {
@@ -178,7 +183,7 @@ class CloudflareService
      */
     public function purgeAllPage(): void
     {
-        if (Toolkit::getInstance()->getSettings()->cloudflareEnabled) {
+        if ($this->enabled) {
             $this->purgeUrls(Toolkit::getInstance()->cacheService->getUrlsToWarm());
         }
     }
